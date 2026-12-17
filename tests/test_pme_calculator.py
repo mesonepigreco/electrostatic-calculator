@@ -2,6 +2,7 @@
 Test PME (Particle-Mesh Ewald) calculator against NUFFT implementation.
 Verifies energy/force accuracy, force-energy consistency, spline convergence, and stress.
 """
+from ase import Atoms
 import pytest
 import numpy as np
 import sys
@@ -146,6 +147,58 @@ def test_pme_forces_are_energy_derivatives():
 
     assert max_diff < 5e-4, \
         f"PME forces are not energy derivatives: max diff = {max_diff:.2e} eV/Ang"
+
+
+@pytest.mark.skipif(not calc.__PME_JULIA_EXT__, reason="Julia PME backend is unavailable")
+@pytest.mark.parametrize("spline_order", [4, 6])
+def test_pme_position_force_matches_energy(spline_order):
+    """Finite displacements exercise the derivative of the moving mesh weights."""
+    reference = Atoms(
+        "NaClMgO",
+        scaled_positions=[[0.0, 0.0, 0.0], [0.39, 0.31, 0.21],
+                          [0.63, 0.73, 0.47], [0.19, 0.62, 0.78]],
+        cell=[[5.1, 0.0, 0.0], [0.7, 5.4, 0.0], [0.3, 0.4, 6.1]],
+        pbc=True,
+    )
+    structure = CC.Structure.Structure()
+    structure.generate_from_ase_atoms(reference)
+    charges = np.array([1.4, -1.6, 2.0, -1.8])[:, None, None] * np.diag([1.0, 0.8, 1.2])
+    dielectric = np.diag([2.0, 2.8, 3.2])
+
+    pme = calc.ElectrostaticCalculator()
+    pme.eta = 1.1
+    pme.cutoff = 5.0
+    pme.spline_order = spline_order
+    pme.compute_stress = False
+    pme.init(structure, charges, dielectric, use_nufft=False, use_pme=True)
+    assert pme.julia_speedup
+
+    atoms = reference.copy()
+    positions = reference.positions + [[0.0, 0.0, 0.0], [0.34, -0.24, 0.15],
+                                       [-0.23, 0.38, -0.29], [-0.11, -0.14, 0.14]]
+    atoms.positions[:] = positions
+    atoms.calc = pme
+    assert atoms.get_potential_energy() > 1e-4
+    forces = atoms.get_forces()
+
+    # Equal and opposite shifts leave the anchor fixed and make the directional
+    # derivative orthogonal to the uniform force removed by the acoustic sum rule.
+    h = 1e-4  # Å
+    numerical = np.empty(3)
+    for axis in range(3):
+        step = np.zeros_like(positions)
+        step[1, axis] = h
+        step[2, axis] = -h
+        plus = atoms.copy()
+        minus = atoms.copy()
+        plus.positions[:] += step
+        minus.positions[:] -= step
+        plus.calc = minus.calc = pme
+        e_plus = plus.get_potential_energy()
+        e_minus = minus.get_potential_energy()
+        numerical[axis] = -(e_plus - e_minus) / (2 * h)
+
+    np.testing.assert_allclose(forces[1] - forces[2], numerical, rtol=0.0, atol=1e-7)
 
 
 def test_pme_spline_order_convergence():
