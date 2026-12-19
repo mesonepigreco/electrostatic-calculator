@@ -416,10 +416,10 @@ function _pme_impl(atomic_positions::Matrix{T}, reference_struct::Matrix{T},
                         φ_at_atom[a] += φ_val * weight
 
                         # B-spline derivative: dM(w+k)/dw at each grid point
-                        # Note: negative sign because grid index g-k moves opposite to w
-                        dφ_dw[a, 1] -= φ_val * dbsp1 * bsp2 * bsp3
-                        dφ_dw[a, 2] -= φ_val * bsp1 * dbsp2 * bsp3
-                        dφ_dw[a, 3] -= φ_val * bsp1 * bsp2 * dbsp3
+                        # g-k is fixed within a mesh cell, so dM_p(w+k)/dw = +M'_p(w+k).
+                        dφ_dw[a, 1] += φ_val * dbsp1 * bsp2 * bsp3
+                        dφ_dw[a, 2] += φ_val * bsp1 * dbsp2 * bsp3
+                        dφ_dw[a, 3] += φ_val * bsp1 * bsp2 * dbsp3
                     end
                 end
             end
