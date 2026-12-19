@@ -1,0 +1,30 @@
+name: Configure PyCall
+description: Build PyCall against the Python selected by setup-python and verify it.
+runs:
+  using: composite
+  steps:
+    - name: Configure Python path for PyCall
+      shell: bash
+      run: echo "PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+
+    - name: Install Julia dependencies and rebuild PyCall
+      shell: bash
+      run: |
+        julia --startup-file=no -e '
+          using Pkg
+          Pkg.add(["FFTW", "DiffResults", "ForwardDiff", "PyCall"])
+          Pkg.build("PyCall")
+        '
+
+    - name: Verify the selected Python and bridge
+      shell: bash
+      run: |
+        julia --startup-file=no -e '
+          using PyCall
+          sys = pyimport("sys")
+          @assert realpath(sys.executable) == realpath(ENV["PYTHON"])
+          pyimport("ase")
+          pyimport("cellconstructor")
+          pyimport("julia")
+          println("PyCall Python: ", sys.executable)
+        '
