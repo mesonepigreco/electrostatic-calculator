@@ -194,7 +194,7 @@ Parameters:
 function _pme_impl(atomic_positions::Matrix{T}, reference_struct::Matrix{T},
                    unit_cell::Matrix{T}, Z::Matrix{T}, ε::Matrix{T},
                    η::T, volume::T, mesh_sizes::Vector{Int},
-                   spline_order::Int) where {T}
+                   spline_order::Int; compute_stress::Bool=false) where {T}
 
     n_atoms = size(atomic_positions, 1)
     p = spline_order
@@ -288,6 +288,11 @@ function _pme_impl(atomic_positions::Matrix{T}, reference_struct::Matrix{T},
 
     # Energy accumulator
     energy = zero(T)
+    # Compression-positive virial W_ab = -dE/dJ_ab, where rows are
+    # deformed as r -> r J and A -> A J. Fixed fractional coordinates
+    # and mesh imply that the B-spline weights do not change under J.
+    virial = compute_stress ? zeros(T, 3, 3) : nothing
+    eps_sym = compute_stress ? (ε + ε') / 2 : nothing
 
     for i3 in 1:N3
         m3 = i3 - 1
@@ -346,7 +351,27 @@ function _pme_impl(atomic_positions::Matrix{T}, reference_struct::Matrix{T},
                             G_vec[3] * Q_hat[i1, i2, i3, 3]
 
                 # Energy: (1/2) * prefactor * |G · ρ̃|²
-                energy += prefactor * abs2(G_dot_rho) / 2
+                e_g = prefactor * abs2(G_dot_rho) / 2
+                energy += e_g
+
+                if compute_stress
+                    # At J=I, dG_j/dJ_ab = -G_b δ_ja and dlog(V)/dJ_ab = δ_ab.
+                    # Differentiate the reciprocal kernel, including the
+                    # volume, Gaussian screening and dielectric denominator.
+                    # Explicit contractions avoid per-mode allocations on Julia 1.10.
+                    epsG = (
+                        eps_sym[1, 1]*G1 + eps_sym[1, 2]*G2 + eps_sym[1, 3]*G3,
+                        eps_sym[2, 1]*G1 + eps_sym[2, 2]*G2 + eps_sym[2, 3]*G3,
+                        eps_sym[3, 1]*G1 + eps_sym[3, 2]*G2 + eps_sym[3, 3]*G3,
+                    )
+                    for b in 1:3, a in 1:3
+                        dlogK = -(a == b) + η^2 * G_vec[a] * G_vec[b] +
+                                2 * G_vec[b] * epsG[a] / GεG
+                        dS = -G_vec[b] * Q_hat[i1, i2, i3, a]
+                        virial[a, b] -= e_g * dlogK +
+                            prefactor * real(conj(G_dot_rho) * dS)
+                    end
+                end
 
                 # Potential: φ̃_a = prefactor * G_a * (G · ρ̃)
                 for a in 1:3
@@ -433,6 +458,17 @@ function _pme_impl(atomic_positions::Matrix{T}, reference_struct::Matrix{T},
             end
         end
 
+        if compute_stress
+            # At fixed fractional positions the remaining strain dependence
+            # is through p_i = Z_i u_i, where u is ASR-corrected. Its derivative
+            # is dp_j/dJ_ab = Z_{j b} u_a. The gathered potential already
+            # provides dE/dp, so no additional derivative meshes or FFTs are
+            # needed. force[i_atom,b] currently contains just -dE/du_b.
+            for b in 1:3, a in 1:3
+                virial[a, b] += δr[i_atom, a] * force[i_atom, b]
+            end
+        end
+
         # Force term 2: position derivative
         # F_{i,β}^(2) = -N_total × Σ_a z_{i,a} × ∂φ_a/∂r_{i,β}
         # ∂φ_a/∂r_{i,β} = Σ_γ dφ_dw[a,γ] × N_γ × (A⁻¹)_{β,γ}
@@ -454,6 +490,11 @@ function _pme_impl(atomic_positions::Matrix{T}, reference_struct::Matrix{T},
         @views force[i, :] .-= force_asr[1, :]
     end
 
+    if compute_stress
+        # The physical (symmetric strain) stress is compression-positive.
+        # The Python ASE interface applies its existing sign/unit conversion.
+        return energy, force, (virial + virial') / (2 * volume)
+    end
     return energy, force
 end
 
@@ -485,51 +526,27 @@ end
 """
     get_energy_forces_pme_stress(atomic_positions, reference_struct, unit_cell, Z, ε, η, volume, mesh_sizes, spline_order)
 
-Same as get_energy_forces_pme but also computes the stress tensor via numerical differentiation.
-Uses numerical strain derivatives because FFTW does not support ForwardDiff Dual types.
+Same as get_energy_forces_pme, but also computes the analytic symmetric
+stress tensor (compression-positive, Hartree/Bohr³) from the derivative of
+the same discretized PME energy with respect to homogeneous strain.
+
+The cell and both coordinate sets are affinely co-deformed, keeping the
+fractional coordinates, mesh dimensions, Born charges, dielectric tensor and
+screening length fixed. The derivative reuses the reciprocal dipole fields
+and real-space gathered potential, without finite differences or extra FFTs.
 """
 function get_energy_forces_pme_stress(atomic_positions, reference_struct, unit_cell,
                                       Z, ε, η, volume, mesh_sizes, spline_order)
     T = Float64
-    n_atoms = size(atomic_positions, 1)
-    p = convert(Int, spline_order)
-    ms = convert(Vector{Int}, mesh_sizes)
-
-    ap = convert(Matrix{T}, atomic_positions)
-    rs = convert(Matrix{T}, reference_struct)
-    uc = convert(Matrix{T}, unit_cell)
-    Zc = convert(Matrix{T}, Z)
-    εc = convert(Matrix{T}, ε)
-    ηc = convert(T, η)
-    vc = convert(T, volume)
-
-    # Compute energy and forces at zero strain
-    energy, force = _pme_impl(ap, rs, uc, Zc, εc, ηc, vc, ms, p)
-
-    # Compute stress via numerical strain derivatives
-    δ = T(1e-5)
-    stress = zeros(T, 3, 3)
-
-    for i in 1:3
-        for j in 1:3
-            ε_strain = zeros(T, 3, 3)
-            ε_strain[i, j] = δ
-
-            strain_matrix = Matrix{T}(I, 3, 3) + ε_strain
-            factor = one(T) + ε_strain[1, 1] + ε_strain[2, 2] + ε_strain[3, 3]
-
-            new_ap = ap * strain_matrix
-            new_rs = rs * strain_matrix
-            new_uc = uc * strain_matrix
-            new_volume = vc * factor
-
-            e_plus, _ = _pme_impl(new_ap, new_rs, new_uc, Zc, εc, ηc, new_volume, ms, p)
-
-            stress[i, j] = -(e_plus - energy) / (δ * vc)
-        end
-    end
-
-    return energy, force, stress
+    return _pme_impl(convert(Matrix{T}, atomic_positions),
+                     convert(Matrix{T}, reference_struct),
+                     convert(Matrix{T}, unit_cell),
+                     convert(Matrix{T}, Z),
+                     convert(Matrix{T}, ε),
+                     convert(T, η),
+                     convert(T, volume),
+                     convert(Vector{Int}, mesh_sizes),
+                     convert(Int, spline_order); compute_stress=true)
 end
 
 end  # module
