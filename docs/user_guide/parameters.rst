@@ -75,7 +75,7 @@ compute_stress
 **Type**: bool
 **Default**: False (auto-detected based on Julia availability)
 
-Enable stress tensor calculation. Requires Julia.
+Enable stress tensor calculation. Requires Julia. The PME backend evaluates the symmetric stress analytically as the strain derivative of the same mesh energy, with fixed mesh dimensions and material tensors during the derivative. The reciprocal kernel and gathered mesh potential are reused without additional FFTs. The direct and NUFFT backends use automatic differentiation.
 
 **Example:**
 

@@ -314,5 +314,68 @@ def test_pme_stress():
         f"PME stress mismatch:\n  Analytical: {stress}\n  Numerical: {numerical_stress}"
 
 
+@pytest.mark.skipif(not calc.__PME_JULIA_EXT__, reason="Julia PME backend is unavailable")
+@pytest.mark.parametrize("spline_order,mesh", [(4, [11, 12, 13]), (6, [12, 14, 16])])
+def test_pme_analytic_stress_fixed_mesh(spline_order, mesh):
+    """Test the exact strained mesh energy, including anisotropy and shear.
+
+    Call the same Julia entry points as the ASE calculator, but keep the
+    mesh fixed explicitly so the numerical reference cannot change grid
+    dimensions across a strain step.
+    """
+    cell = np.array([[10.2, 0.0, 0.0],
+                     [1.4, 10.8, 0.0],
+                     [0.6, 0.8, 12.2]])
+    reference = np.array([[0.08, 0.11, 0.14], [0.39, 0.31, 0.21],
+                          [0.63, 0.73, 0.47], [0.19, 0.62, 0.78]]) @ cell
+    displacements = np.array([[0.01, -0.02, 0.03],
+                              [0.68, -0.48, 0.30],
+                              [-0.46, 0.76, -0.58],
+                              [-0.22, -0.28, 0.28]])
+    positions = reference + displacements
+    # General (not necessarily symmetric) Born tensors, exactly neutral.
+    rng = np.random.default_rng(42)
+    charges = rng.normal(size=(4, 3, 3)) + np.array(
+        [1.4, -1.6, 2.0, -1.8])[:, None, None] * np.eye(3)
+    charges -= charges.mean(axis=0)
+    z = np.hstack(charges)
+    dielectric = np.array([[2.0, 0.2, -0.1],
+                           [0.2, 2.8, 0.3],
+                           [-0.1, 0.3, 3.2]])
+    eta = 2.2
+    volume = np.linalg.det(cell)
+    mesh = np.array(mesh, dtype=np.int64)
+    jl = calc.julia.Main
+
+    def energy_force(j):
+        return jl.get_energy_forces_pme(
+            positions @ j, reference @ j, cell @ j, z, dielectric, eta,
+            volume * np.linalg.det(j), mesh, spline_order)
+
+    energy, force = energy_force(np.eye(3))
+    energy_stress, force_stress, stress = jl.get_energy_forces_pme_stress(
+        positions, reference, cell, z, dielectric, eta, volume, mesh, spline_order)
+    stress = np.asarray(stress)
+    assert abs(energy) > 1e-6
+    np.testing.assert_allclose(energy_stress, energy, rtol=0, atol=1e-13)
+    np.testing.assert_allclose(force_stress, force, rtol=0, atol=1e-13)
+    np.testing.assert_allclose(stress, stress.T, rtol=0, atol=1e-14)
+    assert np.max(np.abs(stress)) > 1e-8
+
+    numerical = np.zeros((3, 3))
+    h = 2e-5
+    for a in range(3):
+        for b in range(a, 3):
+            strain = np.zeros((3, 3))
+            if a == b:
+                strain[a, b] = h
+            else:
+                strain[a, b] = strain[b, a] = h / 2
+            e_plus, _ = energy_force(np.eye(3) + strain)
+            e_minus, _ = energy_force(np.eye(3) - strain)
+            numerical[a, b] = numerical[b, a] = -(e_plus - e_minus) / (2 * h * volume)
+    np.testing.assert_allclose(stress, numerical, rtol=2e-7, atol=2e-11)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
