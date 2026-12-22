@@ -358,7 +358,12 @@ function _pme_impl(atomic_positions::Matrix{T}, reference_struct::Matrix{T},
                     # At J=I, dG_j/dJ_ab = -G_b δ_ja and dlog(V)/dJ_ab = δ_ab.
                     # Differentiate the reciprocal kernel, including the
                     # volume, Gaussian screening and dielectric denominator.
-                    epsG = ntuple(a -> sum(eps_sym[a, j] * G_vec[j] for j in 1:3), 3)
+                    # Explicit contractions avoid per-mode allocations on Julia 1.10.
+                    epsG = (
+                        eps_sym[1, 1]*G1 + eps_sym[1, 2]*G2 + eps_sym[1, 3]*G3,
+                        eps_sym[2, 1]*G1 + eps_sym[2, 2]*G2 + eps_sym[2, 3]*G3,
+                        eps_sym[3, 1]*G1 + eps_sym[3, 2]*G2 + eps_sym[3, 3]*G3,
+                    )
                     for b in 1:3, a in 1:3
                         dlogK = -(a == b) + η^2 * G_vec[a] * G_vec[b] +
                                 2 * G_vec[b] * epsG[a] / GεG
